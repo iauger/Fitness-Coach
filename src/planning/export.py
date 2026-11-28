@@ -175,6 +175,9 @@ def is_ours(external_id: str | None, plan_name: str) -> bool:
         external_id) is not None
 
 
+DUPLICATE_LOOKBACK_DAYS = 28
+
+
 def reconcile(conn, client, today: date, plan_name: str | None = None,
               horizon_days: int = 60) -> dict:
     """
@@ -199,23 +202,52 @@ def reconcile(conn, client, today: date, plan_name: str | None = None,
     still exist, so the event stayed on the athlete's watch for good. An orphan is a remote event
     whose `external_id` has this plan's exact shape and matches no local session. Nothing else is
     ever named: not an event with no `external_id`, and not another plan's.
+
+    **Duplicates are named too, as `duplicate_ids`, and they are looked for in the past as well.**
+    A second remote event with the same `external_id` as one a session owns is invisible to the
+    orphan test (the id *is* owned) and the push never creates over an id it believes it holds, so
+    a full second copy of a horizon sat on the calendar for two weeks, past dates included. The
+    window therefore reaches `DUPLICATE_LOOKBACK_DAYS` back; orphans are still only events from
+    today on, because a past event with no session is history, not a leftover.
     """
     plan_name = plan_name or configured_plan_name()
-    events = client.get_events(today, today + timedelta(days=horizon_days))
-    remote = {e.get("external_id"): e.get("id") for e in events if e.get("external_id")}
+    events = client.get_events(today - timedelta(days=DUPLICATE_LOOKBACK_DAYS),
+                               today + timedelta(days=horizon_days))
+    mine = [e for e in events if e.get("id") is not None and is_ours(e.get("external_id"), plan_name)]
+
+    # One event per external_id is the whole identity of a session on the calendar. A second event
+    # carrying the same id is a duplicate, whatever made it. Keep the one a local row already
+    # points at, else the newest, and name the rest.
+    recorded = {r["external_id"]: _as_event_id(r["remote_event_id"]) for r in conn.execute(
+        "SELECT external_id, remote_event_id FROM prescribed_sessions WHERE plan_name = ?", (plan_name,))}
+    ids_by_external: dict[str, list[int]] = {}
+    for e in mine:
+        ids_by_external.setdefault(e["external_id"], []).append(e["id"])
+    keeper: dict[str, int] = {}
+    duplicate_ids: list[int] = []
+    for external_id, ids in ids_by_external.items():
+        keeper[external_id] = recorded.get(external_id) if recorded.get(external_id) in ids else max(ids)
+        duplicate_ids += sorted(i for i in ids if i != keeper[external_id])
+
     rows = pending(conn, today, plan_name)
     relinked = 0
     for row in rows:
-        if row["remote_event_id"] or row["external_id"] not in remote:
+        want = keeper.get(row["external_id"])
+        if want is None or _as_event_id(row["remote_event_id"]) == want:
+            continue
+        # No link, or a link to an event that is not on the calendar: the push would delete the
+        # dead id (a no-op) and create another event beside the one already there.
+        if row["remote_event_id"] and _as_event_id(row["remote_event_id"]) in {i for ids in ids_by_external.values() for i in ids}:
             continue
         conn.execute("UPDATE prescribed_sessions SET remote_event_id = ? WHERE id = ?",
-                     (str(remote[row["external_id"]]), row["id"]))
+                     (str(want), row["id"]))
         relinked += 1
     local = {row["external_id"] for row in rows}
-    orphan_ids = [e["id"] for e in events
-                  if e.get("id") is not None and is_ours(e.get("external_id"), plan_name)
-                  and e["external_id"] not in local]
-    return {"remote_events": len(remote), "relinked": relinked, "orphan_ids": orphan_ids}
+    orphan_ids = [e["id"] for e in mine
+                  if e["external_id"] not in local
+                  and (e.get("start_date_local") or today.isoformat())[:10] >= today.isoformat()]
+    return {"remote_events": len(ids_by_external), "relinked": relinked,
+            "orphan_ids": orphan_ids, "duplicate_ids": duplicate_ids}
 
 
 def push(conn, client, today: date, plan_name: str | None = None,

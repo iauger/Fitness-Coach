@@ -1067,7 +1067,7 @@ Push the stored horizon to the intervals.icu calendar.
 - imports: clock, planning.archetypes (lazy), planning.constants, planning.roller (lazy), planning.zwo
 - used by: maintenance
 - defs: build_payload(rows); event_for(row, zwo); is_ours(external_id, plan_name); pending(conn, today, plan_name); push(conn, client, today, plan_name, dry_run); reconcile(conn, client, today, plan_name, horizon_days); rideable(session)
-- constants: CATEGORY, MIDNIGHT, SPORT_BY_ARCHETYPE
+- constants: CATEGORY, DUPLICATE_LOOKBACK_DAYS, MIDNIGHT, SPORT_BY_ARCHETYPE
 - private helpers: 3
 - tables: reads prescribed_sessions; writes prescribed_sessions
 - tested by: test_calendar_orphans, test_export, test_maintenance
